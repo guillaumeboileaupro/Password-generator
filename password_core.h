@@ -1,7 +1,6 @@
 #ifndef PASSWORD_CORE_H
 #define PASSWORD_CORE_H
 
-#include <cstddef>
 #include <string>
 #include <vector>
 
@@ -13,11 +12,13 @@ struct PasswordOptions {
 };
 
 std::vector<unsigned char> sha256_bytes(const std::vector<unsigned char>& data);
-std::vector<unsigned char> derive_stream(const std::vector<unsigned char>& seed, std::size_t needed);
+
+// Legacy function name kept for UI compatibility. The supplied bytes are
+// consumed as conditioned physical entropy and are never expanded by a PRNG.
 std::string generate_password_from_seed(
     int length,
     const PasswordOptions& options,
-    const std::vector<unsigned char>& seed
+    const std::vector<unsigned char>& physical_entropy
 );
 
 #endif
