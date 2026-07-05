@@ -6,11 +6,16 @@
 #include <cstdint>
 #include <stdexcept>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 using namespace std;
 
 namespace {
+
+constexpr size_t kEntropyChunkSize = 64;
+constexpr size_t kMinimumPhysicalCaptureBytes = 4096;
+constexpr size_t kMinimumDistinctSamples = 32;
 
 string build_charset(const PasswordOptions& options, vector<string>& subsets) {
     string charset;
@@ -35,98 +40,143 @@ string build_charset(const PasswordOptions& options, vector<string>& subsets) {
     return charset;
 }
 
-void ensure_stream_capacity(
-    const vector<unsigned char>& seed,
-    vector<unsigned char>& stream,
-    size_t index,
-    size_t minimum_remaining
-) {
-    if (stream.size() >= index + minimum_remaining) {
-        return;
-    }
-
-    const size_t grown_size = max(stream.size() * 2, index + minimum_remaining + 64);
-    stream = derive_stream(seed, grown_size);
+vector<unsigned char> sha256_digest(const unsigned char* data, size_t size) {
+    vector<unsigned char> hash(SHA256_DIGEST_LENGTH);
+    SHA256(data, size, hash.data());
+    return hash;
 }
 
-char draw_without_bias(
-    const string& charset,
-    const vector<unsigned char>& seed,
-    vector<unsigned char>& stream,
-    size_t& index
-) {
+int16_t read_sample(const vector<unsigned char>& data, size_t sample_index) {
+    const size_t byte_index = sample_index * 2;
+    const uint16_t low = data[byte_index];
+    const uint16_t high = static_cast<uint16_t>(data[byte_index + 1]) << 8;
+    return static_cast<int16_t>(low | high);
+}
+
+void validate_physical_capture(const vector<unsigned char>& data) {
+    if (data.size() < kMinimumPhysicalCaptureBytes || data.size() % 2 != 0) {
+        throw runtime_error("Microphone capture is too short or malformed. / La capture du microphone est trop courte ou invalide.");
+    }
+
+    const size_t sample_count = data.size() / 2;
+    unordered_set<int16_t> distinct_samples;
+    distinct_samples.reserve(kMinimumDistinctSamples * 2);
+
+    int16_t previous = read_sample(data, 0);
+    distinct_samples.insert(previous);
+
+    size_t transitions = 0;
+    size_t current_run = 1;
+    size_t longest_run = 1;
+
+    for (size_t i = 1; i < sample_count; ++i) {
+        const int16_t sample = read_sample(data, i);
+        distinct_samples.insert(sample);
+
+        if (sample == previous) {
+            ++current_run;
+            longest_run = max(longest_run, current_run);
+        } else {
+            ++transitions;
+            current_run = 1;
+            previous = sample;
+        }
+    }
+
+    const size_t minimum_transitions = max<size_t>(32, sample_count / 100);
+    if (distinct_samples.size() < kMinimumDistinctSamples
+        || transitions < minimum_transitions
+        || longest_run > sample_count / 4) {
+        throw runtime_error("Microphone signal has insufficient physical variation. / Le signal du microphone manque de variation physique.");
+    }
+}
+
+class EntropyReader {
+public:
+    explicit EntropyReader(const vector<unsigned char>& entropy)
+        : entropy_(entropy) {
+    }
+
+    unsigned char next_byte() {
+        if (index_ >= entropy_.size()) {
+            throw runtime_error("Not enough physical entropy. / Pas assez d'entropie physique.");
+        }
+        return entropy_[index_++];
+    }
+
+    uint16_t next_u16() {
+        const uint16_t high = next_byte();
+        const uint16_t low = next_byte();
+        return static_cast<uint16_t>((high << 8) | low);
+    }
+
+private:
+    const vector<unsigned char>& entropy_;
+    size_t index_ = 0;
+};
+
+char draw_without_bias(const string& charset, EntropyReader& entropy) {
     const unsigned int charset_size = static_cast<unsigned int>(charset.size());
     const unsigned int limit = 256 - (256 % charset_size);
 
     while (true) {
-        ensure_stream_capacity(seed, stream, index, 1);
-
-        const unsigned char value = stream[index++];
+        const unsigned char value = entropy.next_byte();
         if (value < limit) {
             return charset[value % charset_size];
         }
     }
 }
 
-void shuffle_password(
-    string& password,
-    const vector<unsigned char>& seed,
-    vector<unsigned char>& stream,
-    size_t& index
-) {
+size_t draw_index_without_bias(size_t bound, EntropyReader& entropy) {
+    const uint32_t range = 1u << 16;
+    const uint32_t limit = range - (range % static_cast<uint32_t>(bound));
+
+    while (true) {
+        const uint16_t value = entropy.next_u16();
+        if (value < limit) {
+            return value % bound;
+        }
+    }
+}
+
+void shuffle_password(string& password, EntropyReader& entropy) {
     if (password.size() < 2) {
         return;
     }
 
     for (size_t i = password.size() - 1; i > 0; --i) {
-        const unsigned int bound = static_cast<unsigned int>(i + 1);
-        const unsigned int limit = 256 - (256 % bound);
-
-        while (true) {
-            ensure_stream_capacity(seed, stream, index, 1);
-
-            const unsigned char value = stream[index++];
-            if (value < limit) {
-                swap(password[i], password[value % bound]);
-                break;
-            }
-        }
+        swap(password[i], password[draw_index_without_bias(i + 1, entropy)]);
     }
 }
 
 }  // namespace
 
 vector<unsigned char> sha256_bytes(const vector<unsigned char>& data) {
-    vector<unsigned char> hash(SHA256_DIGEST_LENGTH);
-    SHA256(data.data(), data.size(), hash.data());
-    return hash;
-}
-
-vector<unsigned char> derive_stream(const vector<unsigned char>& seed, size_t needed) {
-    vector<unsigned char> output;
-    output.reserve(needed);
-    uint64_t counter = 0;
-
-    while (output.size() < needed) {
-        vector<unsigned char> block = seed;
-
-        for (int i = 0; i < 8; ++i) {
-            block.push_back(static_cast<unsigned char>((counter >> (i * 8)) & 0xFF));
-        }
-
-        vector<unsigned char> digest = sha256_bytes(block);
-        output.insert(output.end(), digest.begin(), digest.end());
-        ++counter;
+    if (data.size() <= kEntropyChunkSize) {
+        return sha256_digest(data.data(), data.size());
     }
 
-    output.resize(needed);
-    return output;
+    if (data.size() >= kMinimumPhysicalCaptureBytes) {
+        validate_physical_capture(data);
+    }
+
+    vector<unsigned char> conditioned_entropy;
+    const size_t chunk_count = (data.size() + kEntropyChunkSize - 1) / kEntropyChunkSize;
+    conditioned_entropy.reserve(chunk_count * SHA256_DIGEST_LENGTH);
+
+    for (size_t offset = 0; offset < data.size(); offset += kEntropyChunkSize) {
+        const size_t chunk_size = min(kEntropyChunkSize, data.size() - offset);
+        const vector<unsigned char> digest = sha256_digest(data.data() + offset, chunk_size);
+        conditioned_entropy.insert(conditioned_entropy.end(), digest.begin(), digest.end());
+    }
+
+    return conditioned_entropy;
 }
 
 string generate_password_from_seed(
     int length,
     const PasswordOptions& options,
-    const vector<unsigned char>& seed
+    const vector<unsigned char>& physical_entropy
 ) {
     vector<string> subsets;
     const string charset = build_charset(options, subsets);
@@ -143,20 +193,18 @@ string generate_password_from_seed(
         throw runtime_error("Length must cover every selected character type. / La longueur doit couvrir chaque type de caractere choisi.");
     }
 
-    vector<unsigned char> stream = derive_stream(seed, max(static_cast<size_t>(length), static_cast<size_t>(16)));
-    size_t index = 0;
-
+    EntropyReader entropy(physical_entropy);
     string password;
     password.reserve(length);
 
     for (const string& subset : subsets) {
-        password += draw_without_bias(subset, seed, stream, index);
+        password += draw_without_bias(subset, entropy);
     }
 
     while (static_cast<int>(password.size()) < length) {
-        password += draw_without_bias(charset, seed, stream, index);
+        password += draw_without_bias(charset, entropy);
     }
 
-    shuffle_password(password, seed, stream, index);
+    shuffle_password(password, entropy);
     return password;
 }
