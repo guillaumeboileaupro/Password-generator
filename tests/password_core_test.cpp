@@ -49,6 +49,14 @@ bool contains_any(const string& value, const string& charset) {
     return false;
 }
 
+vector<unsigned char> fixture_entropy(size_t size = 4096) {
+    vector<unsigned char> entropy(size);
+    for (size_t i = 0; i < size; ++i) {
+        entropy[i] = static_cast<unsigned char>((i * 73 + i / 3 + 19) & 0xFF);
+    }
+    return entropy;
+}
+
 void test_sha256_bytes() {
     const vector<unsigned char> input = {'a', 'b', 'c'};
     const string digest = to_hex(sha256_bytes(input));
@@ -59,27 +67,27 @@ void test_sha256_bytes() {
     );
 }
 
-void test_derive_stream_is_stable() {
-    const vector<unsigned char> seed = {1, 2, 3, 4};
-    const vector<unsigned char> short_stream = derive_stream(seed, 32);
-    const vector<unsigned char> long_stream = derive_stream(seed, 80);
+void test_large_capture_is_conditioned_without_counter_expansion() {
+    const vector<unsigned char> input = fixture_entropy();
+    const vector<unsigned char> conditioned = sha256_bytes(input);
 
-    expect(short_stream.size() == 32, "short derive_stream size mismatch");
-    expect(long_stream.size() == 80, "long derive_stream size mismatch");
-    expect(equal(short_stream.begin(), short_stream.end(), long_stream.begin()), "derive_stream prefix must be stable");
+    expect(conditioned.size() == 2048, "each fresh 64-byte capture chunk must produce one SHA-256 digest");
 }
 
-void test_derive_stream_accepts_zero_length() {
-    const vector<unsigned char> seed = {1, 2, 3, 4};
-    const vector<unsigned char> stream = derive_stream(seed, 0);
+void test_constant_physical_capture_is_rejected() {
+    const vector<unsigned char> silent_capture(4096, 0);
 
-    expect(stream.empty(), "derive_stream must allow zero-length output");
+    try {
+        static_cast<void>(sha256_bytes(silent_capture));
+        fail("constant microphone capture must be rejected");
+    } catch (const runtime_error&) {
+    }
 }
 
-void test_generate_password_from_seed_with_all_groups() {
+void test_generate_password_from_physical_entropy_with_all_groups() {
     const PasswordOptions options{true, true, true, true};
-    const vector<unsigned char> seed = {'m', 'i', 'c', 'r', 'o'};
-    const string password = generate_password_from_seed(24, options, seed);
+    const vector<unsigned char> entropy = sha256_bytes(fixture_entropy());
+    const string password = generate_password_from_seed(24, options, entropy);
 
     expect(password.size() == 24, "password length mismatch");
     expect(contains_any(password, "abcdefghijklmnopqrstuvwxyz"), "missing lowercase");
@@ -90,8 +98,8 @@ void test_generate_password_from_seed_with_all_groups() {
 
 void test_generate_password_single_charset() {
     const PasswordOptions options{false, false, true, false};
-    const vector<unsigned char> seed = {9, 8, 7, 6, 5, 4, 3, 2};
-    const string password = generate_password_from_seed(40, options, seed);
+    const vector<unsigned char> entropy = sha256_bytes(fixture_entropy());
+    const string password = generate_password_from_seed(40, options, entropy);
 
     expect(password.size() == 40, "single charset password length mismatch");
     expect(password.find_first_not_of("0123456789") == string::npos, "single charset password contains unexpected characters");
@@ -99,28 +107,30 @@ void test_generate_password_single_charset() {
 
 void test_generate_password_length_one() {
     const PasswordOptions options{true, false, false, false};
-    const vector<unsigned char> seed = {4, 2, 4, 2};
-    const string password = generate_password_from_seed(1, options, seed);
+    const vector<unsigned char> entropy = {42};
+    const string password = generate_password_from_seed(1, options, entropy);
 
     expect(password.size() == 1, "length-one password mismatch");
     expect(contains_any(password, "abcdefghijklmnopqrstuvwxyz"), "length-one password must stay in charset");
 }
 
-void test_generate_password_is_deterministic() {
+void test_generation_refuses_to_expand_exhausted_entropy() {
     const PasswordOptions options{true, true, true, true};
-    const vector<unsigned char> seed = {7, 1, 4, 9, 2, 8};
-    const string first = generate_password_from_seed(32, options, seed);
-    const string second = generate_password_from_seed(32, options, seed);
+    const vector<unsigned char> entropy = {1, 2, 3, 4};
 
-    expect_equal(first, second, "password generation must be deterministic for the same seed");
+    try {
+        static_cast<void>(generate_password_from_seed(32, options, entropy));
+        fail("generation must fail instead of pseudo-randomly expanding exhausted entropy");
+    } catch (const runtime_error&) {
+    }
 }
 
 void test_generate_password_throws_without_charset() {
     const PasswordOptions options{false, false, false, false};
-    const vector<unsigned char> seed = {1};
+    const vector<unsigned char> entropy = {1};
 
     try {
-        static_cast<void>(generate_password_from_seed(10, options, seed));
+        static_cast<void>(generate_password_from_seed(10, options, entropy));
         fail("expected exception when no charset is selected");
     } catch (const runtime_error&) {
     }
@@ -128,10 +138,10 @@ void test_generate_password_throws_without_charset() {
 
 void test_generate_password_throws_when_length_is_too_short() {
     const PasswordOptions options{true, true, true, false};
-    const vector<unsigned char> seed = {1, 2, 3};
+    const vector<unsigned char> entropy = {1, 2, 3};
 
     try {
-        static_cast<void>(generate_password_from_seed(2, options, seed));
+        static_cast<void>(generate_password_from_seed(2, options, entropy));
         fail("expected exception when length is too short");
     } catch (const runtime_error&) {
     }
@@ -139,10 +149,10 @@ void test_generate_password_throws_when_length_is_too_short() {
 
 void test_generate_password_throws_when_length_is_non_positive() {
     const PasswordOptions options{true, false, false, false};
-    const vector<unsigned char> seed = {1, 2, 3};
+    const vector<unsigned char> entropy = {1, 2, 3};
 
     try {
-        static_cast<void>(generate_password_from_seed(0, options, seed));
+        static_cast<void>(generate_password_from_seed(0, options, entropy));
         fail("expected exception when length is non positive");
     } catch (const runtime_error&) {
     }
@@ -152,12 +162,12 @@ void test_generate_password_throws_when_length_is_non_positive() {
 
 int main() {
     test_sha256_bytes();
-    test_derive_stream_is_stable();
-    test_derive_stream_accepts_zero_length();
-    test_generate_password_from_seed_with_all_groups();
+    test_large_capture_is_conditioned_without_counter_expansion();
+    test_constant_physical_capture_is_rejected();
+    test_generate_password_from_physical_entropy_with_all_groups();
     test_generate_password_single_charset();
     test_generate_password_length_one();
-    test_generate_password_is_deterministic();
+    test_generation_refuses_to_expand_exhausted_entropy();
     test_generate_password_throws_without_charset();
     test_generate_password_throws_when_length_is_too_short();
     test_generate_password_throws_when_length_is_non_positive();
