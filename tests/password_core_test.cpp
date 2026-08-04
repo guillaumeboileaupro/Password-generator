@@ -71,7 +71,15 @@ void test_large_capture_is_conditioned_without_counter_expansion() {
     const vector<unsigned char> input = fixture_entropy();
     const vector<unsigned char> conditioned = sha256_bytes(input);
 
-    expect(conditioned.size() == 2048, "each fresh 64-byte capture chunk must produce one SHA-256 digest");
+    expect(conditioned.size() == 2048, "each fresh 64-byte capture chunk must produce one mixed digest block");
+}
+
+void test_large_capture_is_mixed_with_fresh_system_entropy() {
+    const vector<unsigned char> input = fixture_entropy();
+    const vector<unsigned char> first = sha256_bytes(input);
+    const vector<unsigned char> second = sha256_bytes(input);
+
+    expect(first != second, "the same microphone capture must be mixed with fresh system CSPRNG output");
 }
 
 void test_constant_physical_capture_is_rejected() {
@@ -163,6 +171,7 @@ void test_generate_password_throws_when_length_is_non_positive() {
 int main() {
     test_sha256_bytes();
     test_large_capture_is_conditioned_without_counter_expansion();
+    test_large_capture_is_mixed_with_fresh_system_entropy();
     test_constant_physical_capture_is_rejected();
     test_generate_password_from_physical_entropy_with_all_groups();
     test_generate_password_single_charset();

@@ -1,9 +1,12 @@
 #include "password_core.h"
 
+#include <openssl/crypto.h>
+#include <openssl/rand.h>
 #include <openssl/sha.h>
 
 #include <algorithm>
 #include <cstdint>
+#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -44,6 +47,26 @@ vector<unsigned char> sha256_digest(const unsigned char* data, size_t size) {
     vector<unsigned char> hash(SHA256_DIGEST_LENGTH);
     SHA256(data, size, hash.data());
     return hash;
+}
+
+void secure_cleanse(vector<unsigned char>& data) {
+    if (!data.empty()) {
+        OPENSSL_cleanse(data.data(), data.size());
+    }
+    data.clear();
+}
+
+vector<unsigned char> system_random_bytes(size_t size) {
+    if (size > static_cast<size_t>(numeric_limits<int>::max())) {
+        throw runtime_error("Requested entropy buffer is too large. / Le tampon d'entropie demande est trop grand.");
+    }
+
+    vector<unsigned char> output(size);
+    if (size > 0 && RAND_priv_bytes(output.data(), static_cast<int>(size)) != 1) {
+        secure_cleanse(output);
+        throw runtime_error("Unable to obtain secure system entropy. / Impossible d'obtenir l'entropie securisee du systeme.");
+    }
+    return output;
 }
 
 int16_t read_sample(const vector<unsigned char>& data, size_t sample_index) {
@@ -99,7 +122,7 @@ public:
 
     unsigned char next_byte() {
         if (index_ >= entropy_.size()) {
-            throw runtime_error("Not enough physical entropy. / Pas assez d'entropie physique.");
+            throw runtime_error("Not enough secure entropy. / Pas assez d'entropie securisee.");
         }
         return entropy_[index_++];
     }
@@ -166,9 +189,19 @@ vector<unsigned char> sha256_bytes(const vector<unsigned char>& data) {
 
     for (size_t offset = 0; offset < data.size(); offset += kEntropyChunkSize) {
         const size_t chunk_size = min(kEntropyChunkSize, data.size() - offset);
-        const vector<unsigned char> digest = sha256_digest(data.data() + offset, chunk_size);
+        vector<unsigned char> digest = sha256_digest(data.data() + offset, chunk_size);
         conditioned_entropy.insert(conditioned_entropy.end(), digest.begin(), digest.end());
+        secure_cleanse(digest);
     }
+
+    // The microphone is additional physical input, never the sole security
+    // foundation. XOR with OpenSSL's private CSPRNG output preserves the full
+    // strength of the system RNG even if the microphone is predictable.
+    vector<unsigned char> system_entropy = system_random_bytes(conditioned_entropy.size());
+    for (size_t i = 0; i < conditioned_entropy.size(); ++i) {
+        conditioned_entropy[i] ^= system_entropy[i];
+    }
+    secure_cleanse(system_entropy);
 
     return conditioned_entropy;
 }
@@ -176,7 +209,7 @@ vector<unsigned char> sha256_bytes(const vector<unsigned char>& data) {
 string generate_password_from_seed(
     int length,
     const PasswordOptions& options,
-    const vector<unsigned char>& physical_entropy
+    const vector<unsigned char>& secure_entropy
 ) {
     vector<string> subsets;
     const string charset = build_charset(options, subsets);
@@ -193,7 +226,7 @@ string generate_password_from_seed(
         throw runtime_error("Length must cover every selected character type. / La longueur doit couvrir chaque type de caractere choisi.");
     }
 
-    EntropyReader entropy(physical_entropy);
+    EntropyReader entropy(secure_entropy);
     string password;
     password.reserve(length);
 
