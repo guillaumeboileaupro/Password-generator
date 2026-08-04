@@ -19,6 +19,27 @@ extract_metric() {
     ' "$report_file"
 }
 
+extract_percentage() {
+    printf '%s\n' "$1" | awk -F '[:%]' '{ print $2 }'
+}
+
+check_metric() {
+    local label="$1"
+    local summary="$2"
+    local actual
+
+    actual="$(extract_percentage "$summary")"
+
+    if ! awk -v actual="$actual" -v minimum="$minimum" 'BEGIN { exit !(actual + 0 >= minimum + 0) }'; then
+        printf 'Coverage check failed: password_core.cpp %s %.2f%% is below %.2f%%\n' \
+            "$label" "$actual" "$minimum" >&2
+        return 1
+    fi
+
+    printf 'Coverage check passed: password_core.cpp %s %.2f%% >= %.2f%%\n' \
+        "$label" "$actual" "$minimum"
+}
+
 line_summary="$(extract_metric "Lines executed")"
 branch_summary="$(extract_metric "Branches executed")"
 taken_summary="$(extract_metric "Taken at least once")"
@@ -30,13 +51,13 @@ printf '%s\n' "$taken_summary"
 printf '%s\n' "$call_summary"
 
 if [[ -n "$minimum" ]]; then
-    line_coverage="$(printf '%s\n' "$line_summary" | awk -F '[:%]' '{ print $2 }')"
-    if ! awk -v actual="$line_coverage" -v minimum="$minimum" 'BEGIN { exit !(actual + 0 >= minimum + 0) }'; then
-        printf 'Coverage check failed: password_core.cpp line coverage %.2f%% is below %.2f%%\n' \
-            "$line_coverage" "$minimum" >&2
+    failures=0
+
+    check_metric "line coverage" "$line_summary" || failures=1
+    check_metric "taken-branch coverage" "$taken_summary" || failures=1
+    check_metric "call coverage" "$call_summary" || failures=1
+
+    if [[ "$failures" -ne 0 ]]; then
         exit 1
     fi
-
-    printf 'Coverage check passed: password_core.cpp line coverage %.2f%% >= %.2f%%\n' \
-        "$line_coverage" "$minimum"
 fi

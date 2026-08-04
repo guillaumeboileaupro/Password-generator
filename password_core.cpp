@@ -6,7 +6,6 @@
 
 #include <algorithm>
 #include <cstdint>
-#include <limits>
 #include <stdexcept>
 #include <string>
 #include <unordered_set>
@@ -19,6 +18,12 @@ namespace {
 constexpr size_t kEntropyChunkSize = 64;
 constexpr size_t kMinimumPhysicalCaptureBytes = 4096;
 constexpr size_t kMinimumDistinctSamples = 32;
+
+bool openssl_secure_random_fill(unsigned char* output, size_t size) {
+    return size == 0 || RAND_priv_bytes(output, static_cast<int>(size)) == 1;
+}
+
+SecureRandomFillFn g_secure_random_fill = openssl_secure_random_fill;
 
 string build_charset(const PasswordOptions& options, vector<string>& subsets) {
     string charset;
@@ -50,19 +55,13 @@ vector<unsigned char> sha256_digest(const unsigned char* data, size_t size) {
 }
 
 void secure_cleanse(vector<unsigned char>& data) {
-    if (!data.empty()) {
-        OPENSSL_cleanse(data.data(), data.size());
-    }
+    OPENSSL_cleanse(data.data(), data.size());
     data.clear();
 }
 
 vector<unsigned char> system_random_bytes(size_t size) {
-    if (size > static_cast<size_t>(numeric_limits<int>::max())) {
-        throw runtime_error("Requested entropy buffer is too large. / Le tampon d'entropie demande est trop grand.");
-    }
-
     vector<unsigned char> output(size);
-    if (size > 0 && RAND_priv_bytes(output.data(), static_cast<int>(size)) != 1) {
+    if (!g_secure_random_fill(output.data(), output.size())) {
         secure_cleanse(output);
         throw runtime_error("Unable to obtain secure system entropy. / Impossible d'obtenir l'entropie securisee du systeme.");
     }
@@ -174,6 +173,14 @@ void shuffle_password(string& password, EntropyReader& entropy) {
 
 }  // namespace
 
+void set_secure_random_fill_for_tests(SecureRandomFillFn fill_fn) {
+    g_secure_random_fill = fill_fn != nullptr ? fill_fn : openssl_secure_random_fill;
+}
+
+void reset_secure_random_fill_for_tests() {
+    g_secure_random_fill = openssl_secure_random_fill;
+}
+
 vector<unsigned char> sha256_bytes(const vector<unsigned char>& data) {
     if (data.size() <= kEntropyChunkSize) {
         return sha256_digest(data.data(), data.size());
@@ -194,9 +201,6 @@ vector<unsigned char> sha256_bytes(const vector<unsigned char>& data) {
         secure_cleanse(digest);
     }
 
-    // The microphone is additional physical input, never the sole security
-    // foundation. XOR with OpenSSL's private CSPRNG output preserves the full
-    // strength of the system RNG even if the microphone is predictable.
     vector<unsigned char> system_entropy = system_random_bytes(conditioned_entropy.size());
     for (size_t i = 0; i < conditioned_entropy.size(); ++i) {
         conditioned_entropy[i] ^= system_entropy[i];
