@@ -11,8 +11,6 @@ using namespace std;
 
 namespace {
 
-unsigned char g_fill_value = 0;
-
 void fail(const string& message) {
     cerr << "TEST FAILURE: " << message << '\n';
     exit(1);
@@ -28,24 +26,6 @@ void expect_equal(const string& actual, const string& expected, const string& me
     if (actual != expected) {
         fail(message + " | actual=" + actual + " expected=" + expected);
     }
-}
-
-template <typename Function>
-void expect_runtime_error(Function function, const string& message) {
-    try {
-        function();
-        fail(message);
-    } catch (const runtime_error&) {
-    }
-}
-
-bool deterministic_random_fill(unsigned char* output, size_t size) {
-    fill(output, output + size, g_fill_value);
-    return true;
-}
-
-bool failing_random_fill(unsigned char*, size_t) {
-    return false;
 }
 
 string to_hex(const vector<unsigned char>& data) {
@@ -70,17 +50,6 @@ bool contains_any(const string& value, const string& charset) {
     return false;
 }
 
-vector<unsigned char> samples_to_bytes(const vector<int16_t>& samples) {
-    vector<unsigned char> bytes;
-    bytes.reserve(samples.size() * 2);
-    for (int16_t sample : samples) {
-        const uint16_t value = static_cast<uint16_t>(sample);
-        bytes.push_back(static_cast<unsigned char>(value & 0xFF));
-        bytes.push_back(static_cast<unsigned char>(value >> 8));
-    }
-    return bytes;
-}
-
 vector<unsigned char> fixture_entropy(size_t size = 4096) {
     vector<unsigned char> entropy(size);
     for (size_t i = 0; i < size; ++i) {
@@ -89,131 +58,197 @@ vector<unsigned char> fixture_entropy(size_t size = 4096) {
     return entropy;
 }
 
+bool deterministic_random_fill(unsigned char* output, size_t size) {
+    for (size_t i = 0; i < size; ++i) {
+        output[i] = static_cast<unsigned char>((i * 29 + 7) & 0xFF);
+    }
+    return true;
+}
+
+bool alternate_random_fill(unsigned char* output, size_t size) {
+    for (size_t i = 0; i < size; ++i) {
+        output[i] = static_cast<unsigned char>((i * 31 + 11) & 0xFF);
+    }
+    return true;
+}
+
+bool failing_random_fill(unsigned char*, size_t) {
+    return false;
+}
+
+void expect_runtime_error(const function<void()>& operation, const string& message) {
+    try {
+        operation();
+        fail(message);
+    } catch (const runtime_error&) {
+    }
+}
+
 void test_sha256_bytes() {
     const vector<unsigned char> input = {'a', 'b', 'c'};
+    const string digest = to_hex(sha256_bytes(input));
     expect_equal(
-        to_hex(sha256_bytes(input)),
+        digest,
         "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         "sha256 digest mismatch"
     );
 }
 
-void test_partial_chunk_is_conditioned() {
-    set_secure_random_fill_for_tests(deterministic_random_fill);
-    g_fill_value = 0;
-
-    const vector<unsigned char> input(65, 7);
-    const vector<unsigned char> conditioned = sha256_bytes(input);
-    expect(conditioned.size() == 64, "65 bytes must produce two SHA-256 blocks");
-}
-
 void test_large_capture_is_conditioned_and_mixed() {
     set_secure_random_fill_for_tests(deterministic_random_fill);
+
+    const vector<unsigned char> input = fixture_entropy();
+    const vector<unsigned char> conditioned = sha256_bytes(input);
+
+    expect(conditioned.size() == 2048, "each 64-byte capture chunk must produce one mixed digest block");
+    reset_secure_random_fill_for_tests();
+}
+
+void test_different_system_entropy_changes_output() {
     const vector<unsigned char> input = fixture_entropy();
 
-    g_fill_value = 0;
+    set_secure_random_fill_for_tests(deterministic_random_fill);
     const vector<unsigned char> first = sha256_bytes(input);
-    g_fill_value = 0xA5;
+
+    set_secure_random_fill_for_tests(alternate_random_fill);
     const vector<unsigned char> second = sha256_bytes(input);
 
-    expect(first.size() == 2048, "each 64-byte capture chunk must produce one digest block");
     expect(first != second, "different CSPRNG bytes must change conditioned entropy");
+    reset_secure_random_fill_for_tests();
 }
 
-void test_secure_random_failure_is_reported() {
+void test_random_source_failure_is_rejected() {
     set_secure_random_fill_for_tests(failing_random_fill);
     expect_runtime_error(
-        [] { static_cast<void>(sha256_bytes(vector<unsigned char>(65, 1))); },
-        "CSPRNG failure must abort entropy conditioning"
+        [] { static_cast<void>(sha256_bytes(fixture_entropy())); },
+        "failed system entropy must abort generation"
     );
-    set_secure_random_fill_for_tests(nullptr);
+    reset_secure_random_fill_for_tests();
 }
 
-void test_capture_shape_is_validated() {
-    set_secure_random_fill_for_tests(deterministic_random_fill);
+void test_null_random_hook_restores_production_source() {
+    set_secure_random_fill_for_tests(nullptr);
+    const vector<unsigned char> conditioned = sha256_bytes(fixture_entropy());
+    expect(!conditioned.empty(), "null test hook must restore the production RNG");
+    reset_secure_random_fill_for_tests();
+}
 
+void test_short_capture_is_rejected() {
+    expect_runtime_error(
+        [] { static_cast<void>(sha256_bytes(vector<unsigned char>(4095, 1))); },
+        "short microphone capture must be rejected"
+    );
+}
+
+void test_odd_capture_is_rejected() {
     expect_runtime_error(
         [] { static_cast<void>(sha256_bytes(vector<unsigned char>(4097, 1))); },
-        "odd microphone capture must be rejected"
+        "odd-sized microphone capture must be rejected"
     );
+}
 
+void test_constant_physical_capture_is_rejected() {
     expect_runtime_error(
         [] { static_cast<void>(sha256_bytes(vector<unsigned char>(4096, 0))); },
         "constant microphone capture must be rejected"
     );
+}
 
-    vector<int16_t> low_transition_samples;
-    for (int value = 0; value < 32; ++value) {
-        low_transition_samples.insert(low_transition_samples.end(), 64, static_cast<int16_t>(value));
+void test_low_transition_capture_is_rejected() {
+    vector<unsigned char> capture(4096, 0);
+    for (size_t sample = 0; sample < 31; ++sample) {
+        const int16_t value = static_cast<int16_t>(sample);
+        capture[sample * 2] = static_cast<unsigned char>(value & 0xFF);
+        capture[sample * 2 + 1] = static_cast<unsigned char>((value >> 8) & 0xFF);
     }
+
     expect_runtime_error(
-        [&] { static_cast<void>(sha256_bytes(samples_to_bytes(low_transition_samples))); },
+        [&capture] { static_cast<void>(sha256_bytes(capture)); },
         "capture with too few transitions must be rejected"
     );
+}
 
-    vector<int16_t> long_run_samples(600, 0);
-    for (int value = 1; value <= 1448; ++value) {
-        long_run_samples.push_back(static_cast<int16_t>(value));
-    }
+void test_long_constant_run_is_rejected() {
+    vector<unsigned char> capture = fixture_entropy();
+    fill(capture.begin(), capture.begin() + 2048, 0);
+
     expect_runtime_error(
-        [&] { static_cast<void>(sha256_bytes(samples_to_bytes(long_run_samples))); },
+        [&capture] { static_cast<void>(sha256_bytes(capture)); },
         "capture with an excessive constant run must be rejected"
     );
 }
 
-void test_all_character_groups_and_each_individual_group() {
-    set_secure_random_fill_for_tests(deterministic_random_fill);
-    g_fill_value = 0x5A;
-    const vector<unsigned char> entropy = sha256_bytes(fixture_entropy());
+void test_generate_password_with_all_groups() {
+    const PasswordOptions options{true, true, true, true};
+    const vector<unsigned char> entropy = fixture_entropy();
+    const string password = generate_password_from_seed(24, options, entropy);
 
-    const PasswordOptions all{true, true, true, true};
-    const string password = generate_password_from_seed(24, all, entropy);
     expect(password.size() == 24, "password length mismatch");
     expect(contains_any(password, "abcdefghijklmnopqrstuvwxyz"), "missing lowercase");
     expect(contains_any(password, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"), "missing uppercase");
     expect(contains_any(password, "0123456789"), "missing digit");
     expect(contains_any(password, "!@#$%^&*()-_=+[]{};:,.?/"), "missing symbol");
+}
 
-    const vector<pair<PasswordOptions, string>> individual_groups = {
+void test_each_single_charset() {
+    const vector<unsigned char> entropy = fixture_entropy();
+    const vector<pair<PasswordOptions, string>> cases = {
         {{true, false, false, false}, "abcdefghijklmnopqrstuvwxyz"},
         {{false, true, false, false}, "ABCDEFGHIJKLMNOPQRSTUVWXYZ"},
         {{false, false, true, false}, "0123456789"},
         {{false, false, false, true}, "!@#$%^&*()-_=+[]{};:,.?/"}
     };
 
-    for (const auto& group : individual_groups) {
-        const string generated = generate_password_from_seed(1, group.first, {42});
-        expect(generated.find_first_not_of(group.second) == string::npos, "single group generated an invalid character");
+    for (const auto& test_case : cases) {
+        const string password = generate_password_from_seed(40, test_case.first, entropy);
+        expect(password.size() == 40, "single charset password length mismatch");
+        expect(password.find_first_not_of(test_case.second) == string::npos, "single charset contains unexpected characters");
     }
 }
 
-void test_character_and_shuffle_rejection_sampling() {
-    const PasswordOptions digits{false, false, true, false};
-    const string digit = generate_password_from_seed(1, digits, {255, 3});
-    expect_equal(digit, "3", "character rejection sampling must skip out-of-range bytes");
+void test_generate_password_length_one() {
+    const PasswordOptions options{true, false, false, false};
+    const string password = generate_password_from_seed(1, options, {42});
 
-    const PasswordOptions lower{true, false, false, false};
-    const vector<unsigned char> entropy = {0, 1, 2, 255, 255, 0, 0, 0, 0};
-    const string password = generate_password_from_seed(3, lower, entropy);
-    expect(password.size() == 3, "shuffle rejection path must still complete");
+    expect(password.size() == 1, "length-one password mismatch");
+    expect(contains_any(password, "abcdefghijklmnopqrstuvwxyz"), "length-one password must stay in charset");
 }
 
-void test_generation_errors() {
+void test_character_rejection_path() {
+    const PasswordOptions options{false, false, true, false};
+    const vector<unsigned char> entropy = {250, 7};
+    const string password = generate_password_from_seed(1, options, entropy);
+    expect(password == "7", "rejected byte must be skipped before character selection");
+}
+
+void test_shuffle_index_rejection_path() {
+    const PasswordOptions options{true, true, false, false};
+    vector<unsigned char> entropy = {0, 0};
+    entropy.insert(entropy.end(), {255, 255, 0, 0});
+    const string password = generate_password_from_seed(2, options, entropy);
+    expect(password.size() == 2, "shuffle rejection path must still produce a password");
+}
+
+void test_generation_refuses_exhausted_entropy() {
+    const PasswordOptions options{true, true, true, true};
     expect_runtime_error(
-        [] { static_cast<void>(generate_password_from_seed(32, {true, true, true, true}, {1, 2, 3, 4})); },
-        "generation must not expand exhausted entropy"
+        [&options] { static_cast<void>(generate_password_from_seed(32, options, {1, 2, 3, 4})); },
+        "generation must fail instead of expanding exhausted entropy"
     );
+}
+
+void test_generate_password_validation_errors() {
     expect_runtime_error(
         [] { static_cast<void>(generate_password_from_seed(10, {false, false, false, false}, {1})); },
-        "generation without a charset must fail"
+        "no charset must be rejected"
     );
     expect_runtime_error(
         [] { static_cast<void>(generate_password_from_seed(2, {true, true, true, false}, {1, 2, 3})); },
-        "length shorter than selected groups must fail"
+        "length below selected group count must be rejected"
     );
     expect_runtime_error(
         [] { static_cast<void>(generate_password_from_seed(0, {true, false, false, false}, {1})); },
-        "non-positive length must fail"
+        "non-positive length must be rejected"
     );
 }
 
@@ -221,15 +256,23 @@ void test_generation_errors() {
 
 int main() {
     test_sha256_bytes();
-    test_partial_chunk_is_conditioned();
     test_large_capture_is_conditioned_and_mixed();
-    test_secure_random_failure_is_reported();
-    test_capture_shape_is_validated();
-    test_all_character_groups_and_each_individual_group();
-    test_character_and_shuffle_rejection_sampling();
-    test_generation_errors();
+    test_different_system_entropy_changes_output();
+    test_random_source_failure_is_rejected();
+    test_null_random_hook_restores_production_source();
+    test_short_capture_is_rejected();
+    test_odd_capture_is_rejected();
+    test_constant_physical_capture_is_rejected();
+    test_low_transition_capture_is_rejected();
+    test_long_constant_run_is_rejected();
+    test_generate_password_with_all_groups();
+    test_each_single_charset();
+    test_generate_password_length_one();
+    test_character_rejection_path();
+    test_shuffle_index_rejection_path();
+    test_generation_refuses_exhausted_entropy();
+    test_generate_password_validation_errors();
 
-    reset_secure_random_fill_for_tests();
     cout << "All password core tests passed." << '\n';
     return 0;
 }
