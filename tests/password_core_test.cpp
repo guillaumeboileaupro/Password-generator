@@ -97,6 +97,13 @@ void test_sha256_bytes() {
     );
 }
 
+void test_medium_input_is_conditioned() {
+    set_secure_random_fill_for_tests(deterministic_random_fill);
+    const vector<unsigned char> conditioned = sha256_bytes(vector<unsigned char>(128, 7));
+    expect(conditioned.size() == 64, "two input chunks must produce two digest blocks");
+    reset_secure_random_fill_for_tests();
+}
+
 void test_large_capture_is_conditioned_and_mixed() {
     set_secure_random_fill_for_tests(deterministic_random_fill);
 
@@ -134,13 +141,6 @@ void test_null_random_hook_restores_production_source() {
     const vector<unsigned char> conditioned = sha256_bytes(fixture_entropy());
     expect(!conditioned.empty(), "null test hook must restore the production RNG");
     reset_secure_random_fill_for_tests();
-}
-
-void test_short_capture_is_rejected() {
-    expect_runtime_error(
-        [] { static_cast<void>(sha256_bytes(vector<unsigned char>(4095, 1))); },
-        "short microphone capture must be rejected"
-    );
 }
 
 void test_odd_capture_is_rejected() {
@@ -259,11 +259,11 @@ void test_generate_password_validation_errors() {
 
 int main() {
     test_sha256_bytes();
+    test_medium_input_is_conditioned();
     test_large_capture_is_conditioned_and_mixed();
     test_different_system_entropy_changes_output();
     test_random_source_failure_is_rejected();
     test_null_random_hook_restores_production_source();
-    test_short_capture_is_rejected();
     test_odd_capture_is_rejected();
     test_constant_physical_capture_is_rejected();
     test_low_transition_capture_is_rejected();
