@@ -5,8 +5,8 @@ BINDIR ?= $(PREFIX)/bin
 DESKTOPDIR ?= $(PREFIX)/share/applications
 ICONDIR ?= $(PREFIX)/share/icons/hicolor/256x256/apps
 CPPFLAGS += -I.
-GTK_CFLAGS := $(shell pkg-config --cflags gtk+-3.0)
-GTK_LIBS := $(shell pkg-config --libs gtk+-3.0)
+GTK_CFLAGS = $(shell pkg-config --silence-errors --cflags gtk+-3.0)
+GTK_LIBS = $(shell pkg-config --silence-errors --libs gtk+-3.0)
 APP_SOURCES = mdp_gui.cpp password_core.cpp
 TEST_APP = password-core-tests
 TEST_SOURCES = tests/password_core_test.cpp password_core.cpp
@@ -40,14 +40,12 @@ test-ui: $(UI_TEST_APP)
 	xvfb-run -a ./$(UI_TEST_APP)
 
 coverage: CPPFLAGS += --coverage
-coverage: APP_CXXFLAGS += --coverage
 coverage: TEST_LDFLAGS += --coverage
 coverage: clean $(TEST_APP)
 	./$(TEST_APP)
 	bash scripts/coverage_report.sh
 
 coverage-check: CPPFLAGS += --coverage
-coverage-check: APP_CXXFLAGS += --coverage
 coverage-check: TEST_LDFLAGS += --coverage
 coverage-check: clean $(TEST_APP)
 	./$(TEST_APP)
