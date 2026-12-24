@@ -54,7 +54,7 @@ vector<unsigned char> sha256_digest(const unsigned char* data, size_t size) {
     return hash;
 }
 
-void secure_cleanse(vector<unsigned char>& data) {
+void secure_cleanse(vector<unsigned char>& data) noexcept {
     OPENSSL_cleanse(data.data(), data.size());
     data.clear();
 }
@@ -76,7 +76,11 @@ int16_t read_sample(const vector<unsigned char>& data, size_t sample_index) {
 }
 
 void validate_physical_capture(const vector<unsigned char>& data) {
-    if (data.size() < kMinimumPhysicalCaptureBytes || data.size() % 2 != 0) {
+    // Smaller inputs are used for byte conditioning, not as physical captures.
+    if (data.size() < kMinimumPhysicalCaptureBytes) {
+        return;
+    }
+    if (data.size() % 2 != 0) {
         throw runtime_error("Microphone capture is too short or malformed. / La capture du microphone est trop courte ou invalide.");
     }
 
@@ -186,9 +190,7 @@ vector<unsigned char> sha256_bytes(const vector<unsigned char>& data) {
         return sha256_digest(data.data(), data.size());
     }
 
-    if (data.size() >= kMinimumPhysicalCaptureBytes) {
-        validate_physical_capture(data);
-    }
+    validate_physical_capture(data);
 
     vector<unsigned char> conditioned_entropy;
     const size_t chunk_count = (data.size() + kEntropyChunkSize - 1) / kEntropyChunkSize;

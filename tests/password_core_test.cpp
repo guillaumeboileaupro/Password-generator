@@ -5,12 +5,29 @@
 #include <cstdlib>
 #include <functional>
 #include <iostream>
+#include <new>
 #include <stdexcept>
 #include <string>
 #include <utility>
 #include <vector>
 
 using namespace std;
+
+// Inject one allocation failure at a time in this single-threaded test binary.
+static thread_local int allocations_left = -1;
+
+void* operator new(size_t size) {
+    if (allocations_left == 0) {
+        allocations_left = -1;
+        throw bad_alloc();
+    }
+    if (allocations_left > 0) --allocations_left;
+    if (void* p = malloc(size ? size : 1)) return p;
+    throw bad_alloc();
+}
+
+void operator delete(void* p) noexcept { free(p); }
+void operator delete(void* p, size_t) noexcept { free(p); }
 
 namespace {
 
@@ -158,8 +175,8 @@ void test_constant_physical_capture_is_rejected() {
 }
 
 void test_low_transition_capture_is_rejected() {
-    vector<unsigned char> capture(4096, 0);
-    for (size_t sample = 0; sample < 31; ++sample) {
+    vector<unsigned char> capture(8192, 0);
+    for (size_t sample = 0; sample < 32; ++sample) {
         const int16_t value = static_cast<int16_t>(sample);
         capture[sample * 2] = static_cast<unsigned char>(value & 0xFF);
         capture[sample * 2 + 1] = static_cast<unsigned char>((value >> 8) & 0xFF);
@@ -226,10 +243,10 @@ void test_character_rejection_path() {
 
 void test_shuffle_index_rejection_path() {
     const PasswordOptions options{true, true, false, false};
-    vector<unsigned char> entropy = {0, 0};
-    entropy.insert(entropy.end(), {255, 255, 0, 0});
-    const string password = generate_password_from_seed(2, options, entropy);
-    expect(password.size() == 2, "shuffle rejection path must still produce a password");
+    vector<unsigned char> entropy = {0, 0, 0};
+    entropy.insert(entropy.end(), {255, 255, 0, 0, 0, 0});
+    const string password = generate_password_from_seed(3, options, entropy);
+    expect_equal(password, "Aaa", "shuffle must skip the rejected 16-bit index");
 }
 
 void test_generation_refuses_exhausted_entropy() {
@@ -255,9 +272,57 @@ void test_generate_password_validation_errors() {
     );
 }
 
+template<class Operation>
+void test_allocation_failures(Operation op, bool invalid = false) {
+    for (int i = 0; i < 512; ++i) {
+        allocations_left = i;
+        try {
+            op();
+            allocations_left = -1;
+            expect(!invalid, "invalid input was accepted");
+            return;
+        } catch (const bad_alloc&) {
+            allocations_left = -1;
+        } catch (const runtime_error&) {
+            allocations_left = -1;
+            if (!invalid) throw;
+            return;
+        }
+    }
+    fail("allocation failure sweep did not reach a normal outcome");
+}
+
+void test_error_paths() {
+    const auto input = fixture_entropy();
+    const vector<unsigned char> zeros(4096, 0), odd(4097, 0), medium(65, 1), small(8, 1);
+    set_secure_random_fill_for_tests(deterministic_random_fill);
+    test_allocation_failures([&]{ sha256_bytes(input); });
+    test_allocation_failures([&]{ sha256_bytes(small); });
+    test_allocation_failures([&]{ sha256_bytes(odd); }, true);
+    test_allocation_failures([&]{ sha256_bytes(zeros); }, true);
+    set_secure_random_fill_for_tests(failing_random_fill);
+    test_allocation_failures([&]{ sha256_bytes(medium); }, true);
+    set_secure_random_fill_for_tests([](unsigned char*, size_t) -> bool {
+        throw runtime_error("random provider unavailable");
+    });
+    expect_runtime_error([&]{ sha256_bytes(medium); }, "provider exceptions must propagate");
+    reset_secure_random_fill_for_tests();
+    for (int mask = 0; mask < 16; ++mask) {
+        PasswordOptions o{bool(mask & 1), bool(mask & 2), bool(mask & 4), bool(mask & 8)};
+        test_allocation_failures([&]{ generate_password_from_seed(32, o, input); }, mask == 0);
+    }
+    PasswordOptions all{true, true, true, true};
+    for (int n : {0, 1, 32}) {
+        test_allocation_failures([&]{ generate_password_from_seed(n, all, small); }, true);
+    }
+    expect_runtime_error([&]{ generate_password_from_seed(4, all, {}); }, "empty seed");
+    expect_runtime_error([&]{ generate_password_from_seed(4, all, {0,0,0,0}); }, "shuffle exhausted");
+}
+
 }  // namespace
 
 int main() {
+    test_error_paths();
     test_sha256_bytes();
     test_medium_input_is_conditioned();
     test_large_capture_is_conditioned_and_mixed();
